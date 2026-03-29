@@ -242,3 +242,18 @@ app_license = "agpl-3.0"
 # 	"Logging DocType Name": 30  # days to retain logs
 # }
 
+fixtures = [
+    {
+        "dt": "Custom Field",
+        "filters": [
+            [
+                "name",
+                "in",
+                [
+                    "Warehouse-custom_shopreme_store_target",
+                    "Warehouse-custom_shopreme_retail_store"
+                ]
+            ]
+        ]
+    }
+]
