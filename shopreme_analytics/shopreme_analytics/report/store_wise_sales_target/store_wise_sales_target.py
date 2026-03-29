@@ -16,6 +16,9 @@ def execute(filters=None):
     
     total_row = get_total_row(data)
     
+    # 1. Generate the Scorecard Summary BEFORE appending the total_row to the data grid
+    report_summary = get_report_summary(total_row)
+    
     if total_row:
         data.append(total_row)
 
@@ -34,14 +37,51 @@ def execute(filters=None):
         </div>
     """
 
-    return columns, data, report_message, chart
+    # 2. Return the report_summary as the 5th element in the tuple
+    return columns, data, report_message, chart, report_summary
+
+def get_report_summary(total_row):
+    if not total_row:
+        return []
+
+    variance = flt(total_row.get("variance", 0))
+    achieved = flt(total_row.get("achieved_percentage", 0))
+
+    # This array builds the visual scorecards. 
+    # Green indicator if they beat the target, Red if they missed it.
+    return [
+        {
+            "value": total_row.get("target", 0),
+            "indicator": "Blue",
+            "label": _("Global Target"),
+            "datatype": "Currency",
+        },
+        {
+            "value": total_row.get("net_sales", 0),
+            "indicator": "Blue",
+            "label": _("Global Net Sales"),
+            "datatype": "Currency",
+        },
+        {
+            "value": variance,
+            "indicator": "Green" if variance >= 0 else "Red",
+            "label": _("Net Variance"),
+            "datatype": "Currency",
+        },
+        {
+            "value": achieved,
+            "indicator": "Green" if achieved >= 100 else "Red",
+            "label": _("Total % Achieved"),
+            "datatype": "Percent",
+        }
+    ]
 
 def get_columns():
     return [
         {
             "fieldname": "warehouse",
             "label": _("Store (Warehouse)"),
- "fieldtype": "Link",  # <-- Reverted back to Link
+            "fieldtype": "Link",
             "options": "Warehouse",
             "width": 180
         },
@@ -90,6 +130,18 @@ def get_data(filters):
     delta = relativedelta(to_date + timedelta(days=1), from_date)
     months_multiplier = delta.years * 12 + delta.months + (delta.days / 30.0)
 
+    # Fetch only the warehouses this specific user is allowed to see
+    allowed_warehouses = frappe.get_all(
+        "Warehouse",
+        filters={"custom_shopreme_retail_store": 1, "company": filters.get("company")},
+        pluck="name"
+    )
+
+    if not allowed_warehouses:
+        return []
+
+    filters["allowed_warehouses"] = tuple(allowed_warehouses)
+
     query = """
         SELECT
             w.name AS warehouse,
@@ -107,7 +159,7 @@ def get_data(filters):
             AND inv.posting_date BETWEEN %(from_date)s AND %(to_date)s
         ) pii ON pii.warehouse = w.name
         WHERE
-            w.custom_shopreme_retail_store = 1
+            w.name IN %(allowed_warehouses)s
             AND w.company = %(company)s
         GROUP BY
             w.name, w.custom_shopreme_store_target
