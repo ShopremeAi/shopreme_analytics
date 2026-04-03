@@ -15,8 +15,6 @@ def execute(filters=None):
     data = get_data(filters)
     
     total_row = get_total_row(data)
-    
-    # 1. Generate the Scorecard Summary BEFORE appending the total_row to the data grid
     report_summary = get_report_summary(total_row)
     
     if total_row:
@@ -28,16 +26,15 @@ def execute(filters=None):
         <div style="padding: 10px; background-color: var(--bg-light-gray); border-radius: 8px; margin-bottom: 15px; font-size: 13px;">
             <b>Report Calculations:</b><br>
             <ul style="margin-bottom: 0; padding-left: 20px;">
+                <li><b>Groups:</b> Automatically roll up Targets and Sales from child stores across all levels.</li>
                 <li><b>Period Target:</b> Base monthly target scaled to fit the selected date range.</li>
                 <li><b>Gross Sales:</b> Total of all POS sales (excluding returns).</li>
                 <li><b>Returns:</b> Total of all POS returns (Credit Notes).</li>
                 <li><b>Net Sales:</b> Gross Sales - Returns.</li>
-                <li><b>Variance:</b> Net Sales - Period Target.</li>
             </ul>
         </div>
     """
 
-    # 2. Return the report_summary as the 5th element in the tuple
     return columns, data, report_message, chart, report_summary
 
 def get_report_summary(total_row):
@@ -47,8 +44,6 @@ def get_report_summary(total_row):
     variance = flt(total_row.get("variance", 0))
     achieved = flt(total_row.get("achieved_percentage", 0))
 
-    # This array builds the visual scorecards. 
-    # Green indicator if they beat the target, Red if they missed it.
     return [
         {
             "value": total_row.get("target", 0),
@@ -81,9 +76,8 @@ def get_columns():
         {
             "fieldname": "warehouse",
             "label": _("Store (Warehouse)"),
-            "fieldtype": "Link",
-            "options": "Warehouse",
-            "width": 180
+            "fieldtype": "Data", # Required for Tree indenting to work
+            "width": 240
         },
         {
             "fieldname": "target",
@@ -130,53 +124,108 @@ def get_data(filters):
     delta = relativedelta(to_date + timedelta(days=1), from_date)
     months_multiplier = delta.years * 12 + delta.months + (delta.days / 30.0)
 
-    # Fetch only the warehouses this specific user is allowed to see
-    allowed_warehouses = frappe.get_all(
+    # 1. Fetch ALL secure warehouses in the exact Tree order (lft)
+    warehouses = frappe.get_all(
         "Warehouse",
-        filters={"custom_shopreme_retail_store": 1, "company": filters.get("company")},
-        pluck="name"
+        filters={"company": filters.get("company")},
+        fields=[
+            "name as warehouse", "parent_warehouse", "is_group", 
+            "custom_shopreme_retail_store", "custom_shopreme_store_target"
+        ],
+        order_by="lft asc"
     )
 
-    if not allowed_warehouses:
+    if not warehouses:
         return []
 
-    filters["allowed_warehouses"] = tuple(allowed_warehouses)
+    warehouse_names = [w.warehouse for w in warehouses]
 
-    query = """
+    # 2. Fetch POS Data only for the allowed warehouses
+    pos_data = frappe.db.sql("""
         SELECT
-            w.name AS warehouse,
-            IFNULL(w.custom_shopreme_store_target, 0) AS base_monthly_target,
-            IFNULL(SUM(CASE WHEN pii.base_net_amount > 0 THEN pii.base_net_amount ELSE 0 END), 0) AS gross_sales,
-            ABS(IFNULL(SUM(CASE WHEN pii.base_net_amount < 0 THEN pii.base_net_amount ELSE 0 END), 0)) AS returns,
-            IFNULL(SUM(pii.base_net_amount), 0) AS net_sales
-        FROM
-            `tabWarehouse` w
-        LEFT JOIN (
-            SELECT item.warehouse, item.base_net_amount
-            FROM `tabPOS Invoice Item` item
-            JOIN `tabPOS Invoice` inv ON inv.name = item.parent
-            WHERE inv.docstatus = 1
-            AND inv.posting_date BETWEEN %(from_date)s AND %(to_date)s
-        ) pii ON pii.warehouse = w.name
-        WHERE
-            w.name IN %(allowed_warehouses)s
-            AND w.company = %(company)s
-        GROUP BY
-            w.name, w.custom_shopreme_store_target
-    """
+            item.warehouse,
+            IFNULL(SUM(CASE WHEN item.base_net_amount > 0 THEN item.base_net_amount ELSE 0 END), 0) AS gross_sales,
+            ABS(IFNULL(SUM(CASE WHEN item.base_net_amount < 0 THEN item.base_net_amount ELSE 0 END), 0)) AS returns,
+            IFNULL(SUM(item.base_net_amount), 0) AS net_sales
+        FROM `tabPOS Invoice Item` item
+        JOIN `tabPOS Invoice` inv ON inv.name = item.parent
+        WHERE inv.docstatus = 1
+          AND inv.posting_date BETWEEN %(from_date)s AND %(to_date)s
+          AND item.warehouse IN %(wh_list)s
+        GROUP BY item.warehouse
+    """, {
+        "from_date": from_date, 
+        "to_date": to_date, 
+        "wh_list": tuple(warehouse_names)
+    }, as_dict=True)
 
-    raw_data = frappe.db.sql(query, filters, as_dict=True)
+    pos_map = {row.warehouse: row for row in pos_data}
 
-    for row in raw_data:
-        row["target"] = row["base_monthly_target"] * months_multiplier
-        row["variance"] = row["net_sales"] - row["target"] 
+    # 3. Initialize the Data Map
+    wh_map = {}
+    for w in warehouses:
+        base_target = flt(w.custom_shopreme_store_target)
         
+        wh_map[w.warehouse] = {
+            "warehouse": w.warehouse,
+            "parent_warehouse": w.parent_warehouse,
+            "is_group": w.is_group,
+            "is_retail": w.custom_shopreme_retail_store,
+            # Groups start at 0 and roll up. Physical stores calculate their dynamic target.
+            "target": base_target * months_multiplier if not w.is_group else 0.0, 
+            "gross_sales": flt(pos_map.get(w.warehouse, {}).get("gross_sales", 0.0)),
+            "returns": flt(pos_map.get(w.warehouse, {}).get("returns", 0.0)),
+            "net_sales": flt(pos_map.get(w.warehouse, {}).get("net_sales", 0.0)),
+            "indent": 0,
+            "has_retail_child": False # Used to hide irrelevant branches (e.g., Raw Materials)
+        }
+
+    # 4. Roll up Data (Bottom-Up Traversal)
+    for w in reversed(warehouses):
+        current = wh_map[w.warehouse]
+        parent_name = current["parent_warehouse"]
+        
+        if parent_name and parent_name in wh_map:
+            parent = wh_map[parent_name]
+            
+            # Roll up the financial totals infinitely up the tree
+            parent["target"] += current["target"]
+            parent["gross_sales"] += current["gross_sales"]
+            parent["returns"] += current["returns"]
+            parent["net_sales"] += current["net_sales"]
+            
+            # If a child is a retail store, flag the parent to ensure it stays visible
+            if current["is_retail"] or current["has_retail_child"]:
+                parent["has_retail_child"] = True
+
+    # 5. Build Final List, Calculate Math, and Set Indents (Top-Down Traversal)
+    final_data = []
+    indent_map = {}
+
+    for w in warehouses:
+        row = wh_map[w.warehouse]
+        
+        # Filter: Only show Retail Stores, or Parent Groups that contain Retail Stores
+        if not row["is_retail"] and not row["has_retail_child"]:
+            continue
+
+        # Calculate exact Indent level for perfect UI nesting
+        if not row["parent_warehouse"] or row["parent_warehouse"] not in indent_map:
+            row["indent"] = 0
+        else:
+            row["indent"] = indent_map[row["parent_warehouse"]] + 1
+        indent_map[row["warehouse"]] = row["indent"]
+
+        # Calculate final Variance & Percentage using the rolled-up numbers
+        row["variance"] = row["net_sales"] - row["target"]
         if row["target"] > 0:
             row["achieved_percentage"] = (row["net_sales"] / row["target"]) * 100
         else:
             row["achieved_percentage"] = 100 if row["net_sales"] > 0 else 0
 
-    return raw_data
+        final_data.append(row)
+
+    return final_data
 
 def get_total_row(data):
     if not data:
@@ -193,11 +242,13 @@ def get_total_row(data):
     }
 
     for row in data:
-        total["target"] += flt(row.get("target"))
-        total["gross_sales"] += flt(row.get("gross_sales"))
-        total["returns"] += flt(row.get("returns"))
-        total["net_sales"] += flt(row.get("net_sales"))
-        total["variance"] += flt(row.get("variance"))
+        # Crucial: Only sum physical stores (is_group == 0) to avoid double counting the rolled-up groups!
+        if row.get("is_group") == 0 and row.get("warehouse") != "Total":
+            total["target"] += flt(row.get("target"))
+            total["gross_sales"] += flt(row.get("gross_sales"))
+            total["returns"] += flt(row.get("returns"))
+            total["net_sales"] += flt(row.get("net_sales"))
+            total["variance"] += flt(row.get("variance"))
 
     if total["target"] > 0:
         total["achieved_percentage"] = (total["net_sales"] / total["target"]) * 100
@@ -207,14 +258,15 @@ def get_total_row(data):
     return total
 
 def get_chart(data):
-    chart_data = [row for row in data if row.get("warehouse") != "Total"]
+    chart_data = [row for row in data if not row.get("is_group") and row.get("warehouse") != "Total"]
 
     if not chart_data:
         return None
 
-    labels = [row.warehouse for row in chart_data]
-    targets = [row.target for row in chart_data]
-    actuals = [row.net_sales for row in chart_data]
+    # FIX: Use .get() instead of dot notation since these are standard Python dicts now
+    labels = [row.get("warehouse") for row in chart_data]
+    targets = [row.get("target") for row in chart_data]
+    actuals = [row.get("net_sales") for row in chart_data]
 
     return {
         "data": {
